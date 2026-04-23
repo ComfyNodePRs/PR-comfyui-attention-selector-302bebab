@@ -9,13 +9,12 @@ Supported backends:
 - split: Split attention (for low VRAM)
 - pytorch: PyTorch's scaled_dot_product_attention (SDPA)
 - xformers: xFormers memory efficient attention
-- sage_auto: SageAttention auto mode
-- sage_cuda: SageAttention CUDA (qk_int8_pv_fp16)
-- sage_triton: SageAttention Triton (qk_int8_pv_fp16)
-- sage_fp8_cuda: SageAttention CUDA fp8
-- sage_fp8_cuda_fast: SageAttention CUDA fp8 optimized
-- sage3: SageAttention 3 (Blackwell GPUs)
-- flash: Flash Attention
+- sage: SageAttention (latest unified API v1.0.6+, supports HND/NHD layouts, smooth_k)
+- flash: Flash Attention (requires flash-attn package)
+
+Note: The old SageAttention APIs (sage_cuda, sage_triton, sage_fp8_*, sage3) have been
+deprecated in favor of the unified sageattn() API which automatically selects the optimal
+implementation based on your GPU and tensor shapes.
 """
 
 import torch
@@ -35,40 +34,9 @@ def check_xformers_available():
 
 
 def check_sage_available():
+    """Check if SageAttention (latest unified API) is available."""
     try:
         from sageattention import sageattn
-        return True
-    except ImportError:
-        return False
-
-
-def check_sage_cuda_available():
-    try:
-        from sageattention import sageattn_qk_int8_pv_fp16_cuda
-        return True
-    except ImportError:
-        return False
-
-
-def check_sage_triton_available():
-    try:
-        from sageattention import sageattn_qk_int8_pv_fp16_triton
-        return True
-    except ImportError:
-        return False
-
-
-def check_sage_fp8_available():
-    try:
-        from sageattention import sageattn_qk_int8_pv_fp8_cuda
-        return True
-    except ImportError:
-        return False
-
-
-def check_sage3_available():
-    try:
-        from sageattn3 import sageattn3_blackwell
         return True
     except ImportError:
         return False
@@ -101,21 +69,7 @@ def get_available_backends():
         backends.append("xformers")
 
     if check_sage_available():
-        backends.append("sage_auto")
-    if check_sage_cuda_available():
-        backends.append("sage_cuda")
-    if check_sage_triton_available():
-        backends.append("sage_triton")
-
-    cc = get_gpu_compute_capability()
-    if check_sage_fp8_available():
-        if cc and (cc[0] > 8 or (cc[0] == 8 and cc[1] >= 9)):
-            backends.append("sage_fp8_cuda")
-            backends.append("sage_fp8_cuda_fast")
-
-    if check_sage3_available():
-        if cc and cc[0] >= 10:
-            backends.append("sage3")
+        backends.append("sage")
 
     if check_flash_available():
         backends.append("flash")
@@ -141,6 +95,84 @@ def get_attention_function(backend):
         return comfy_attn.attention_pytorch
     elif backend == "xformers":
         return comfy_attn.attention_xformers
+    elif backend == "sage":
+        """SageAttention latest API (v2.x / latest from GitHub)
+        
+        Supports multiple implementations:
+        - sageattn: Auto-selects best implementation based on GPU compute capability
+        - sageattn_qk_int8_pv_fp16_cuda: SM80 (A100, A30, A40, RTX30xx)
+        - sageattn_qk_int8_pv_fp16_triton: SM86 (RTX30xx laptop, some datacenter GPUs)
+        - sageattn_qk_int8_pv_fp8_cuda: SM89 (RTX40xx)
+        - sageattn_qk_int8_pv_fp8_cuda_sm90: SM90 (H100, H200)
+        - sageattn_qk_int8_pv_fp8_cuda (sm120/sm121): B200, GB200
+        
+        Features:
+        - INT8 quantization for Q and K matrices
+        - FP8/FP16 PV accumulation for better performance
+        - smooth_k option for improved accuracy
+        - Support for HND and NHD tensor layouts
+        - Support for head_dim 64/96/128
+        """
+        from sageattention import sageattn, sageattn_varlen
+        from sageattention import sageattn_qk_int8_pv_fp16_triton
+        from sageattention import sageattn_qk_int8_pv_fp16_cuda
+        from sageattention import sageattn_qk_int8_pv_fp8_cuda
+        try:
+            from sageattention import sageattn_qk_int8_pv_fp8_cuda_sm90
+            HAS_SM90 = True
+        except ImportError:
+            HAS_SM90 = False
+
+        @wrap_attn
+        def sage_attn(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
+            in_dtype = v.dtype
+            # SageAttention supports float16, bfloat16
+            # Convert to float16/bfloat16 for better performance if using float32
+            if q.dtype == torch.float32 or k.dtype == torch.float32 or v.dtype == torch.float32:
+                # Prefer bfloat16 if available and input is bfloat32, otherwise use float16
+                target_dtype = torch.bfloat16 if q.dtype == torch.bfloat32 else torch.float16
+                q, k, v = q.to(target_dtype), k.to(target_dtype), v.to(target_dtype)
+            
+            if skip_reshape:
+                # HND layout: [batch, heads, seq_len, head_dim]
+                tensor_layout = "HND"
+                b, _, _, dim_head = q.shape
+            else:
+                # NHD layout: [batch, seq_len, heads, head_dim]
+                tensor_layout = "NHD"
+                b, _, dim_total = q.shape
+                dim_head = dim_total // heads
+                q, k, v = (t.view(b, -1, heads, dim_head) for t in (q, k, v))
+            
+            # Call sageattn with appropriate parameters
+            # smooth_k=True by default for better accuracy
+            # pv_accum_dtype options: "fp32", "fp32+fp32", "fp32+fp16"
+            # - "fp32": Full FP32 accumulation (slower but most accurate)
+            # - "fp32+fp32": FP32 accumulation with periodic buffer flush (balanced)
+            # - "fp32+fp16": FP16 accumulation added to FP32 buffer (fastest)
+            try:
+                # Try with smooth_k and pv_accum_dtype parameters (latest API)
+                out = sageattn(
+                    q, k, v, 
+                    is_causal=False, 
+                    tensor_layout=tensor_layout, 
+                    smooth_k=True,
+                    pv_accum_dtype="fp32+fp32"  # Good balance of speed and accuracy
+                ).to(in_dtype)
+            except TypeError:
+                # Fallback for older versions that don't support pv_accum_dtype
+                out = sageattn(q, k, v, is_causal=False, tensor_layout=tensor_layout, smooth_k=True).to(in_dtype)
+            
+            if tensor_layout == "HND":
+                if skip_output_reshape:
+                    return out
+                return out.transpose(1, 2).reshape(b, -1, heads * dim_head)
+            else:
+                if skip_output_reshape:
+                    return out.transpose(1, 2)
+                return out.reshape(b, -1, heads * dim_head)
+        return sage_attn
+
     elif backend == "flash":
         from flash_attn import flash_attn_func
 
@@ -165,167 +197,6 @@ def get_attention_function(backend):
                     return out.transpose(1, 2)
                 return out.reshape(b, -1, heads * dim_head)
         return flash_attn_wrapper
-
-    elif backend == "sage_auto":
-        from sageattention import sageattn
-
-        @wrap_attn
-        def sage_auto_attn(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
-            in_dtype = v.dtype
-            if q.dtype == torch.float32 or k.dtype == torch.float32 or v.dtype == torch.float32:
-                q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
-            if skip_reshape:
-                b, _, _, dim_head = q.shape
-                tensor_layout = "HND"
-            else:
-                b, _, dim_total = q.shape
-                dim_head = dim_total // heads
-                q, k, v = (t.view(b, -1, heads, dim_head) for t in (q, k, v))
-                tensor_layout = "NHD"
-            out = sageattn(q, k, v, is_causal=False, tensor_layout=tensor_layout).to(in_dtype)
-            if tensor_layout == "HND":
-                if skip_output_reshape:
-                    return out
-                return out.transpose(1, 2).reshape(b, -1, heads * dim_head)
-            else:
-                if skip_output_reshape:
-                    return out.transpose(1, 2)
-                return out.reshape(b, -1, heads * dim_head)
-        return sage_auto_attn
-
-    elif backend == "sage_cuda":
-        from sageattention import sageattn_qk_int8_pv_fp16_cuda
-
-        @wrap_attn
-        def sage_cuda_attn(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
-            in_dtype = v.dtype
-            if q.dtype == torch.float32 or k.dtype == torch.float32 or v.dtype == torch.float32:
-                q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
-            if skip_reshape:
-                b, _, _, dim_head = q.shape
-                tensor_layout = "HND"
-            else:
-                b, _, dim_total = q.shape
-                dim_head = dim_total // heads
-                q, k, v = (t.view(b, -1, heads, dim_head) for t in (q, k, v))
-                tensor_layout = "NHD"
-            out = sageattn_qk_int8_pv_fp16_cuda(q, k, v, is_causal=False, pv_accum_dtype="fp32", tensor_layout=tensor_layout).to(in_dtype)
-            if tensor_layout == "HND":
-                if skip_output_reshape:
-                    return out
-                return out.transpose(1, 2).reshape(b, -1, heads * dim_head)
-            else:
-                if skip_output_reshape:
-                    return out.transpose(1, 2)
-                return out.reshape(b, -1, heads * dim_head)
-        return sage_cuda_attn
-
-    elif backend == "sage_triton":
-        from sageattention import sageattn_qk_int8_pv_fp16_triton
-
-        @wrap_attn
-        def sage_triton_attn(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
-            in_dtype = v.dtype
-            if q.dtype == torch.float32 or k.dtype == torch.float32 or v.dtype == torch.float32:
-                q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
-            if skip_reshape:
-                b, _, _, dim_head = q.shape
-                tensor_layout = "HND"
-            else:
-                b, _, dim_total = q.shape
-                dim_head = dim_total // heads
-                q, k, v = (t.view(b, -1, heads, dim_head) for t in (q, k, v))
-                tensor_layout = "NHD"
-            out = sageattn_qk_int8_pv_fp16_triton(q, k, v, is_causal=False, tensor_layout=tensor_layout).to(in_dtype)
-            if tensor_layout == "HND":
-                if skip_output_reshape:
-                    return out
-                return out.transpose(1, 2).reshape(b, -1, heads * dim_head)
-            else:
-                if skip_output_reshape:
-                    return out.transpose(1, 2)
-                return out.reshape(b, -1, heads * dim_head)
-        return sage_triton_attn
-
-    elif backend == "sage_fp8_cuda":
-        from sageattention import sageattn_qk_int8_pv_fp8_cuda
-
-        @wrap_attn
-        def sage_fp8_attn(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
-            in_dtype = v.dtype
-            if q.dtype == torch.float32 or k.dtype == torch.float32 or v.dtype == torch.float32:
-                q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
-            if skip_reshape:
-                b, _, _, dim_head = q.shape
-                tensor_layout = "HND"
-            else:
-                b, _, dim_total = q.shape
-                dim_head = dim_total // heads
-                q, k, v = (t.view(b, -1, heads, dim_head) for t in (q, k, v))
-                tensor_layout = "NHD"
-            out = sageattn_qk_int8_pv_fp8_cuda(q, k, v, is_causal=False, pv_accum_dtype="fp32+fp32", tensor_layout=tensor_layout).to(in_dtype)
-            if tensor_layout == "HND":
-                if skip_output_reshape:
-                    return out
-                return out.transpose(1, 2).reshape(b, -1, heads * dim_head)
-            else:
-                if skip_output_reshape:
-                    return out.transpose(1, 2)
-                return out.reshape(b, -1, heads * dim_head)
-        return sage_fp8_attn
-
-    elif backend == "sage_fp8_cuda_fast":
-        from sageattention import sageattn_qk_int8_pv_fp8_cuda
-
-        @wrap_attn
-        def sage_fp8_fast_attn(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
-            in_dtype = v.dtype
-            if q.dtype == torch.float32 or k.dtype == torch.float32 or v.dtype == torch.float32:
-                q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
-            if skip_reshape:
-                b, _, _, dim_head = q.shape
-                tensor_layout = "HND"
-            else:
-                b, _, dim_total = q.shape
-                dim_head = dim_total // heads
-                q, k, v = (t.view(b, -1, heads, dim_head) for t in (q, k, v))
-                tensor_layout = "NHD"
-            out = sageattn_qk_int8_pv_fp8_cuda(q, k, v, is_causal=False, pv_accum_dtype="fp32+fp16", tensor_layout=tensor_layout).to(in_dtype)
-            if tensor_layout == "HND":
-                if skip_output_reshape:
-                    return out
-                return out.transpose(1, 2).reshape(b, -1, heads * dim_head)
-            else:
-                if skip_output_reshape:
-                    return out.transpose(1, 2)
-                return out.reshape(b, -1, heads * dim_head)
-        return sage_fp8_fast_attn
-
-    elif backend == "sage3":
-        from sageattn3 import sageattn3_blackwell
-
-        @wrap_attn
-        def sage3_attn(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
-            in_dtype = v.dtype
-            if q.dtype == torch.float32 or k.dtype == torch.float32 or v.dtype == torch.float32:
-                q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
-            if skip_reshape:
-                out = sageattn3_blackwell(q, k, v, is_causal=False).to(in_dtype)
-                if skip_output_reshape:
-                    return out
-                b = out.shape[0]
-                return out.transpose(1, 2).reshape(b, -1, heads * q.shape[-1])
-            else:
-                b, _, dim_total = q.shape
-                dim_head = dim_total // heads
-                q = q.view(b, -1, heads, dim_head).permute(0, 2, 1, 3).contiguous()
-                k = k.view(b, -1, heads, dim_head).permute(0, 2, 1, 3).contiguous()
-                v = v.view(b, -1, heads, dim_head).permute(0, 2, 1, 3).contiguous()
-                out = sageattn3_blackwell(q, k, v, is_causal=False).to(in_dtype)
-                if skip_output_reshape:
-                    return out
-                return out.permute(0, 2, 1, 3).reshape(b, -1, heads * dim_head)
-        return sage3_attn
 
     return None
 
@@ -362,12 +233,7 @@ class AttentionSelector:
     ALL_BACKENDS = [
         "pytorch",
         "xformers",
-        "sage_auto",
-        "sage_cuda",
-        "sage_triton",
-        "sage_fp8_cuda",
-        "sage_fp8_cuda_fast",
-        "sage3",
+        "sage",
         "flash",
         "basic",
         "sub_quad",
